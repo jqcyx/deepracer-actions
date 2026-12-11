@@ -1,0 +1,106 @@
+name: DeepRacer Training
+run-name: >-
+  DeepRacer · ${{ inputs.track }} · ${{ inputs.minutes }} min · #${{ github.run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 训练时长（分钟，10–300，训练器启动后计时）
+        type: number
+        default: 30
+      track:
+        description: SimApp 赛道 ID（默认 re:Invent 2018）
+        type: string
+        default: reinvent_base
+      resume_run_id:
+        description: 续训来源的 Run ID（运行详情页 URL 中的数字，留空则新建模型）
+        type: string
+        required: false
+      resume_attempt:
+        description: 续训来源的运行尝试序号（初次运行填 1）
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      TRAIN_MINUTES: ${{ inputs.minutes }}
+      TRACK_ID: ${{ inputs.track }}
+      RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+      RESUME_ATTEMPT: ${{ inputs.resume_attempt }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+    steps:
+      - name: Check out training configuration
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate request
+        id: request
+        run: bash scripts/train.sh validate
+
+      - name: Download previous training result
+        if: inputs.resume_run_id != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.resume_run_id }}
+          name: deepracer-model-${{ inputs.resume_run_id }}-${{ inputs.resume_attempt }}
+          path: ${{ runner.temp }}/deepracer-resume
+
+      - name: Check out DeepRacer-for-Cloud
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: aws-deepracer-community/deepracer-for-cloud
+          ref: 94294dd70cd18c0ff22cb116b2107f8d5983241a
+          path: .drfc
+          persist-credentials: false
+
+      - name: Prepare SimApp and MinIO
+        timeout-minutes: 30
+        run: bash scripts/train.sh prepare
+
+      - name: Run training
+        timeout-minutes: 312
+        run: bash scripts/train.sh train
+
+      - name: Stop training and collect results
+        id: collect
+        if: always() && steps.request.outcome == 'success'
+        timeout-minutes: 8
+        run: bash scripts/train.sh collect
+
+      - name: Upload model and checkpoints
+        id: model
+        if: always() && steps.collect.outputs.checkpoint == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: deepracer-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/deepracer-model/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload logs and run settings
+        if: always() && steps.collect.outcome != 'skipped'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: deepracer-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/deepracer-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summarize run
+        if: always() && steps.collect.outcome != 'skipped'
+        env:
+          MODEL_URL: ${{ steps.model.outputs.artifact-url }}
+        run: bash scripts/train.sh summary
