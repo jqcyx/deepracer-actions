@@ -13,6 +13,10 @@ on:
         description: SimApp 赛道 ID（默认 re:Invent 2018）
         type: string
         default: reinvent_base
+      live_view:
+        description: 启用公开的 Cloudflare Quick Tunnel 实时画面
+        type: boolean
+        default: false
       resume_run_id:
         description: 续训来源的 Run ID（运行详情页 URL 中的数字，留空则新建模型）
         type: string
@@ -33,6 +37,7 @@ jobs:
     env:
       TRAIN_MINUTES: ${{ inputs.minutes }}
       TRACK_ID: ${{ inputs.track }}
+      LIVE_VIEW: ${{ inputs.live_view }}
       RESUME_RUN_ID: ${{ inputs.resume_run_id }}
       RESUME_ATTEMPT: ${{ inputs.resume_attempt }}
       AWS_EC2_METADATA_DISABLED: 'true'
@@ -67,6 +72,12 @@ jobs:
       - name: Prepare SimApp and MinIO
         timeout-minutes: 30
         run: bash scripts/train.sh prepare
+
+      - name: Install cloudflared for live viewing
+        if: inputs.live_view
+        continue-on-error: true
+        timeout-minutes: 3
+        run: bash scripts/train.sh install-tunnel
 
       - name: Run training
         timeout-minutes: 312
