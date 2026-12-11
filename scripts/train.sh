@@ -32,6 +32,8 @@ set_drfc_value() {
 }
 
 activate_drfc() {
+    # DRfC's wrappers read this optional setting directly under the caller's nounset mode.
+    export DR_EXPERIMENT_NAME="${DR_EXPERIMENT_NAME:-}"
     # Upstream activation uses unset optional variables and ends with an interactive-only check.
     set +eu
     set +o pipefail
