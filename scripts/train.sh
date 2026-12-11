@@ -186,9 +186,6 @@ prepare() {
     [[ -n $minio_container ]] || fail 'MinIO did not start. Check the Docker Compose error above.'
     # Docker publishes the port before MinIO is ready, which can reset early connections.
     printf 'Waiting up to 60 seconds for MinIO to become ready.\n'
-    curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 2 \
-        --max-time 5 "$DR_LOCAL_S3_ENDPOINT_URL/minio/health/ready" >/dev/null ||
-        fail 'MinIO did not pass its readiness check.'
     curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 \
         --retry-max-time 60 --max-time 5 "$DR_LOCAL_S3_ENDPOINT_URL/minio/health/ready" >/dev/null ||
         fail 'MinIO did not become ready. See s3-minio-1.log in the diagnostics artifact.'
