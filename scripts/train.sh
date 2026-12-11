@@ -46,15 +46,25 @@ minio() {
 
 build_minio() {
     local version="$1"
+    local source_commit='9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a'
     local build_dir="$RUNNER_TEMP/deepracer-minio-build"
-    mkdir -p "$build_dir"
+    local source_dir="$build_dir/source"
+    local image_dir="$build_dir/image"
+    mkdir -p "$source_dir" "$image_dir"
+    git -C "$source_dir" init --quiet
+    git -C "$source_dir" fetch --quiet --depth=1 https://github.com/minio/minio.git "$source_commit"
+    git -C "$source_dir" checkout --quiet --detach "$source_commit"
+    printf 'Building MinIO %s with its upstream go.sum.\n' "$version"
     (
-        export GOBIN="$build_dir" GOCACHE="$build_dir/cache" GOMODCACHE="$build_dir/mod"
+        cd "$source_dir"
+        export GOCACHE="$build_dir/cache" GOMODCACHE="$build_dir/mod"
         export CGO_ENABLED=0
-        go install "github.com/minio/minio@$version"
+        # Use the upstream checksums and keep verification enabled. Work around intermittent HTTP/2 stream resets.
+        export GODEBUG="${GODEBUG:+$GODEBUG,}http2client=0"
+        go build -mod=readonly -trimpath -o "$image_dir/minio" .
         go clean -cache -modcache
     )
-    docker build --tag "deepracer-local/minio:$version" --file - "$build_dir" <<'DOCKERFILE'
+    docker build --tag "deepracer-local/minio:$version" --file - "$image_dir" <<'DOCKERFILE'
 FROM alpine:3.23
 COPY minio /usr/local/bin/minio
 ENV MINIO_UPDATE=off
