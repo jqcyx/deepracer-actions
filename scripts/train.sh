@@ -44,6 +44,77 @@ minio() {
     aws --profile "$DR_LOCAL_S3_PROFILE" --endpoint-url "$DR_LOCAL_S3_ENDPOINT_URL" "$@"
 }
 
+build_minio() {
+    local version="$1"
+    local build_dir="$RUNNER_TEMP/deepracer-minio-build"
+    mkdir -p "$build_dir"
+    (
+        export GOBIN="$build_dir" GOCACHE="$build_dir/cache" GOMODCACHE="$build_dir/mod"
+        export CGO_ENABLED=0
+        go install "github.com/minio/minio@$version"
+        go clean -cache -modcache
+    )
+    docker build --tag "deepracer-local/minio:$version" --file - "$build_dir" <<'DOCKERFILE'
+FROM alpine:3.23
+COPY minio /usr/local/bin/minio
+ENV MINIO_UPDATE=off
+ENTRYPOINT ["/usr/local/bin/minio"]
+DOCKERFILE
+}
+
+install_tunnel() {
+    if ! command -v envsubst >/dev/null; then
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends gettext-base
+    fi
+    local release='2026.12.0'
+    local binary_url="https://github.com/cloudflare/cloudflared/releases/download/$release/cloudflared-linux-amd64"
+    local digest='55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef'
+    curl --fail --silent --show-error --location --retry 2 --max-time 45 \
+        "$binary_url" --output "$RUNNER_TEMP/deepracer-cloudflared.download"
+    printf '%s  %s\n' "$digest" "$RUNNER_TEMP/deepracer-cloudflared.download" | sha256sum --check
+    install -m 0755 "$RUNNER_TEMP/deepracer-cloudflared.download" "$RUNNER_TEMP/deepracer-cloudflared"
+}
+
+start_live_view() {
+    if [[ ! -x "$RUNNER_TEMP/deepracer-cloudflared" ]]; then
+        printf '::warning::cloudflared is unavailable. See the installation step.\n'
+        return 1
+    fi
+
+    local viewer_log="$diagnostics_dir/viewer.log"
+    local tunnel_log="$diagnostics_dir/cloudflared.log"
+    # Bind the web viewer to loopback and forward MJPEG frames as they arrive.
+    if ! (
+        sed -i 's|"${DR_WEBVIEWER_PORT}:80"|"127.0.0.1:${DR_WEBVIEWER_PORT}:80"|' \
+            "$drfc_dir/docker/docker-compose-webviewer.yml" &&
+        sed -i '/^  listen 80;$/a\  proxy_buffering off;' "$drfc_dir/scripts/viewer/start.sh" &&
+        timeout 35s bash "$drfc_dir/scripts/viewer/start.sh"
+    ) > "$viewer_log" 2>&1; then
+        printf '::warning::DeepRacer viewer setup failed. See viewer.log.\n'
+        return 1
+    fi
+
+    "$RUNNER_TEMP/deepracer-cloudflared" tunnel --no-autoupdate --protocol http2 \
+        --url "http://127.0.0.1:$DR_WEBVIEWER_PORT" > "$tunnel_log" 2>&1 &
+    tunnel_pid=$!
+
+    local deadline=$(( SECONDS + 45 ))
+    local url
+    while (( SECONDS < deadline )) && kill -0 "$tunnel_pid" 2>/dev/null; do
+        url=$(grep -oEm1 'https://[a-z0-9-]+\.trycloudflare\.com' "$tunnel_log" || true)
+        if [[ -n $url ]] && curl --fail --silent --max-time 3 "$url/" >/dev/null; then
+            # The unadorned follow camera works with AWS Kinesis disabled.
+            url="$url/?camera=main_camera"
+            printf 'Live DeepRacer viewer: %s\n' "$url"
+            return 0
+        fi
+        sleep 2
+    done
+    printf '::warning::Cloudflare Quick Tunnel did not become ready. See cloudflared.log.\n'
+    return 1
+}
+
 checkpoint_name() {
     local model_dir="$1/model"
     local name
@@ -78,6 +149,8 @@ prepare() {
         df -h /
     fi
 
+    local minio_version='RELEASE.2025-10-15T17-29-55Z'
+    build_minio "$minio_version"
     python3 -m venv "$drfc_dir/.venv"
     "$drfc_dir/.venv/bin/pip" install --quiet --disable-pip-version-check -r "$drfc_dir/requirements.txt"
     bash "$drfc_dir/bin/init.sh" -c local -a cpu -s compose
@@ -85,8 +158,10 @@ prepare() {
     simapp_version=$(jq -er '.containers.simapp' "$drfc_dir/defaults/dependencies.json")
     docker image inspect "awsdeepracercommunity/deepracer-simapp:${simapp_version}-cpu" >/dev/null
 
+    # The pinned DRfC release hardcodes the Docker Hub image in its MinIO compose file.
+    sed -i 's|image: minio/minio:|image: deepracer-local/minio:|' "$drfc_dir/docker/docker-compose-local.yml"
+    set_drfc_value system DR_MINIO_IMAGE "$minio_version"
     set_drfc_value system DR_CAMERA_KVS_ENABLE False
-    set_drfc_value system DR_MINIO_IMAGE RELEASE.2025-09-07T16-13-09Z
     set_drfc_value run DR_WORLD_NAME "$TRACK_ID"
     set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "training-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
     cp "$project_dir/config/"{reward_function.py,model_metadata.json,hyperparameters.json} "$drfc_dir/custom_files/"
@@ -105,8 +180,13 @@ prepare() {
         "$TRAIN_MINUTES" "${RESUME_RUN_ID:-}" "$RESUME_ATTEMPT" > "$diagnostics_dir/request.txt"
 
     activate_drfc
+    local minio_container
+    minio_container=$(docker ps -q --filter 'label=com.docker.compose.project=s3' \
+        --filter 'label=com.docker.compose.service=minio')
+    [[ -n $minio_container ]] || fail 'MinIO did not start. Check the Docker Compose error above.'
     curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 2 \
-        --max-time 5 "$DR_LOCAL_S3_ENDPOINT_URL/minio/health/ready" >/dev/null
+        --max-time 5 "$DR_LOCAL_S3_ENDPOINT_URL/minio/health/ready" >/dev/null ||
+        fail 'MinIO did not pass its readiness check.'
     if ! minio s3api head-bucket --bucket "$DR_LOCAL_S3_BUCKET" 2>/dev/null; then
         minio s3api create-bucket --bucket "$DR_LOCAL_S3_BUCKET" >/dev/null
     fi
@@ -132,7 +212,9 @@ train() {
     printf 'Waiting for SageMaker Local. The training timer starts when its container is running.\n'
     # RL Coach forwards SageMaker Local output to its own console.
     docker logs --follow "$coach" &
-    trap "kill $! 2>/dev/null || true" EXIT
+    log_pid=$!
+    tunnel_pid=''
+    trap 'kill "$log_pid" ${tunnel_pid:+"$tunnel_pid"} 2>/dev/null || true' EXIT
 
     while true; do
         read -r status exit_code <<< "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$coach")"
@@ -153,6 +235,9 @@ train() {
             if [[ -n $trainer ]]; then
                 training_deadline=$(( SECONDS + 60 * TRAIN_MINUTES ))
                 printf 'SageMaker Local has started. Training budget: %s minutes.\n' "$TRAIN_MINUTES"
+                if [[ ${LIVE_VIEW:-false} == true ]]; then
+                    start_live_view || true
+                fi
             elif (( SECONDS >= startup_deadline )); then
                 fail 'SageMaker Local did not start within eight minutes.'
             fi
@@ -216,6 +301,7 @@ summary() {
 
 case "${1:-}" in
     validate) validate ;;
+    install-tunnel) install_tunnel ;;
     prepare|train|collect|summary)
         : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
         diagnostics_dir="$RUNNER_TEMP/deepracer-diagnostics"
@@ -223,5 +309,5 @@ case "${1:-}" in
         resume_dir="$RUNNER_TEMP/deepracer-resume"
         "$1"
         ;;
-    *) fail 'Usage: train.sh {validate|prepare|train|collect|summary}' ;;
+    *) fail 'Usage: train.sh {validate|prepare|train|collect|summary|install-tunnel}' ;;
 esac
