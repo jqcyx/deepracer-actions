@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepRacer 逐步评估</title>
+<style>
+    :root { color-scheme: light; font-family: "Inter", "Microsoft YaHei", sans-serif; }
+    body { margin: 0 auto; max-width: 1080px; padding: 28px; background: #f3f6f8; color: #172b3b; }
+    h1 { margin: 0 0 10px; font-size: 1.8rem; }
+    h2 { font-size: 1.05rem; }
+    a { color: #005b70; text-underline-offset: 3px; }
+    nav { display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 24px; }
+    section { margin: 16px 0; }
+    .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    select, button { font: inherit; padding: 6px 10px; border: 1px solid #aebdc7; border-radius: 6px; background: #fff; color: inherit; }
+    input[type=range] { flex: 1 1 180px; accent-color: #00798a; }
+    output { min-width: 64px; font-variant-numeric: tabular-nums; }
+    .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 14px; }
+    figure { margin: 0; padding: 14px; border: 1px solid #dbe3e9; border-radius: 10px; background: #fff; }
+    figcaption { font-weight: 650; margin-bottom: 8px; }
+    canvas { display: block; width: 100%; height: auto; }
+    dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin: 16px 0; }
+    dl div { border: 1px solid #dbe3e9; border-radius: 8px; background: #fff; padding: 10px; }
+    dt, .note { color: #4b606f; font-size: .88rem; }
+    dd { margin: 6px 0 0; font-size: 1.1rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    ul { display: flex; flex-wrap: wrap; gap: 20px; padding: 0; list-style: none; }
+    ul:empty { display: none; }
+</style>
+<main>
+    <h1>DeepRacer 逐步评估</h1>
+    <nav aria-label="评估文件"><!--DOWNLOADS--></nav>
+    <p id="no-steps" hidden>本次运行没有可用的逐步记录。</p>
+    <section id="inspector" hidden>
+        <div class="controls">
+            <label for="episode">试跑</label><select id="episode"></select>
+            <button id="previous" type="button" aria-label="上一步">‹</button>
+            <label for="step">步数</label><input id="step" type="range" min="0" value="0">
+            <button id="next" type="button" aria-label="下一步">›</button>
+            <output id="position" for="step"></output>
+        </div>
+        <dl>
+            <div><dt>动作</dt><dd id="action"></dd></div>
+            <div><dt>转向角</dt><dd id="steering"></dd></div>
+            <div><dt>油门指令</dt><dd id="throttle"></dd></div>
+            <div><dt>评估奖励</dt><dd id="reward"></dd></div>
+            <div><dt>进度</dt><dd id="progress"></dd></div>
+            <div><dt>状态</dt><dd id="status"></dd></div>
+        </dl>
+        <div class="charts">
+            <figure><figcaption>车辆轨迹（X / Y）</figcaption><canvas id="trajectory" width="640" height="400" aria-label="车辆轨迹"></canvas></figure>
+            <figure><figcaption>逐步奖励</figcaption><canvas id="rewards" width="640" height="400" aria-label="逐步奖励曲线"></canvas></figure>
+        </div>
+        <p class="note">奖励来自 SimApp 评估使用的默认居中函数。</p>
+    </section>
+    <section id="recordings" hidden>
+        <h2>评估录像</h2>
+        <ul><!--VIDEOS--></ul>
+    </section>
+</main>
+<script type="application/json" id="simtrace"><!--STEPS--></script>
+<script>
+    const get = id => document.getElementById(id);
+    const episodes = JSON.parse(get('simtrace').textContent);
+    const selector = get('episode');
+    const slider = get('step');
+    const selectedEpisode = () => episodes[Number(selector.value)];
+
+    function plot(canvas, points, selected, equalScale) {
+        const ctx = canvas.getContext('2d');
+        const pad = 38;
+        const width = canvas.width - pad * 2;
+        const height = canvas.height - pad * 2;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const [x, y] of points) {
+            minX = Math.min(x, minX);
+            maxX = Math.max(x, maxX);
+            minY = Math.min(y, minY);
+            maxY = Math.max(y, maxY);
+        }
+        const xScale = width / (maxX - minX || 1);
+        const yScale = height / (maxY - minY || 1);
+        const sx = equalScale ? Math.min(xScale, yScale) : xScale;
+        const sy = equalScale ? sx : yScale;
+        const project = ([x, y]) => [
+            canvas.width / 2 + (x - (minX + maxX) / 2) * sx,
+            canvas.height / 2 - (y - (minY + maxY) / 2) * sy,
+        ];
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = '#e2e9ee';
+        ctx.strokeRect(pad, pad, width, height);
+        ctx.fillStyle = '#4b606f';
+        ctx.font = '14px sans-serif';
+        ctx.fillText(maxY.toFixed(2), 4, pad - 8);
+        ctx.fillText(minY.toFixed(2), 4, pad + height);
+        ctx.fillText(minX.toFixed(0), pad, canvas.height - 12);
+        ctx.textAlign = 'right';
+        ctx.fillText(maxX.toFixed(0), pad + width, canvas.height - 12);
+        ctx.textAlign = 'left';
+        ctx.beginPath();
+        points.forEach((point, i) => {
+            const [x, y] = project(point);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = '#00798a';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        const [x, y] = project(points[selected]);
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, 2 * Math.PI);
+        ctx.fillStyle = '#cf4d28';
+        ctx.fill();
+    }
+
+    function render() {
+        const episode = selectedEpisode();
+        const index = Number(slider.value);
+        const step = episode[index];
+        get('position').value = step.step + ' / ' + episode.at(-1).step;
+        get('action').textContent = step.action;
+        get('steering').textContent = step.steering.toFixed(2) + '°';
+        get('throttle').textContent = step.throttle.toFixed(2);
+        get('reward').textContent = step.reward.toFixed(4);
+        get('progress').textContent = step.progress.toFixed(1) + '%';
+        get('status').textContent = step.status;
+        get('previous').disabled = index === 0;
+        get('next').disabled = index === episode.length - 1;
+        plot(get('trajectory'), episode.map(step => [step.x, step.y]), index, true);
+        plot(get('rewards'), episode.map(step => [step.step, step.reward]), index, false);
+    }
+
+    function switchEpisode() {
+        slider.max = selectedEpisode().length - 1;
+        slider.value = 0;
+        render();
+    }
+
+    if (episodes.length) {
+        episodes.forEach((_, index) => selector.add(new Option('试跑 ' + (index + 1), index)));
+        selector.addEventListener('change', switchEpisode);
+        slider.addEventListener('input', render);
+        get('previous').addEventListener('click', () => { slider.stepDown(); render(); });
+        get('next').addEventListener('click', () => { slider.stepUp(); render(); });
+        get('inspector').hidden = false;
+        switchEpisode();
+    } else {
+        get('no-steps').hidden = false;
+    }
+    get('recordings').hidden = !get('recordings').querySelector('a');
+</script>

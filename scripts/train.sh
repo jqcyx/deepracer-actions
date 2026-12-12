@@ -10,8 +10,18 @@ fail() {
 }
 
 validate() {
-    [[ ${TRAIN_MINUTES:-} =~ ^[1-9][0-9]{1,2}$ ]] && (( TRAIN_MINUTES <= 300 )) ||
-        fail 'minutes must be an integer from 10 to 300.'
+    case "$RUN_MODE" in
+        train)
+            [[ ${TRAIN_MINUTES:-} =~ ^[1-9][0-9]{1,2}$ ]] && (( TRAIN_MINUTES <= 300 )) ||
+                fail 'minutes must be an integer from 10 to 300.' ;;
+        evaluate)
+            [[ -n ${RESUME_RUN_ID:-} ]] || fail 'Evaluation requires the source training Run ID.' ;;
+        *) fail 'mode must be train or evaluate.' ;;
+    esac
+    if [[ $RUN_MODE == evaluate || ${AUTO_EVALUATE:-false} == true ]]; then
+        [[ ${EVAL_TRIALS:-} =~ ^[1-9][0-9]?$ ]] && (( EVAL_TRIALS <= 20 )) ||
+            fail 'evaluation_trials must be an integer from 1 to 20.'
+    fi
     [[ ${TRACK_ID:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$ ]] ||
         fail 'track must be a SimApp world ID using letters, digits, underscores or hyphens.'
     [[ -z ${RESUME_RUN_ID:-} || ${RESUME_RUN_ID} =~ ^[1-9][0-9]{0,19}$ ]] ||
@@ -19,6 +29,7 @@ validate() {
     [[ ${RESUME_ATTEMPT:-} =~ ^[1-9][0-9]{0,8}$ ]] ||
         fail 'resume_attempt must be a positive integer.'
 
+    [[ $RUN_MODE == train ]] || return 0
     local file
     for file in hyperparameters.json model_metadata.json; do
         jq -e 'type == "object"' "$project_dir/config/$file" >/dev/null
@@ -96,11 +107,18 @@ start_live_view() {
 
     local viewer_log="$diagnostics_dir/viewer.log"
     local tunnel_log="$diagnostics_dir/cloudflared.log"
-    # Bind the web viewer to loopback and forward MJPEG frames as they arrive.
+    local viewer_project="deepracer-$DR_RUN_ID"
+    if [[ $RUN_MODE == evaluate ]]; then
+        viewer_project="deepracer-eval-$DR_RUN_ID"
+    fi
+    # Point the upstream viewer at the active Compose project and stream frames without buffering.
     if ! (
         sed -i 's|"${DR_WEBVIEWER_PORT}:80"|"127.0.0.1:${DR_WEBVIEWER_PORT}:80"|' \
             "$drfc_dir/docker/docker-compose-webviewer.yml" &&
         sed -i '/^  listen 80;$/a\  proxy_buffering off;' "$drfc_dir/scripts/viewer/start.sh" &&
+        sed -i "s|--filter name=\"deepracer-\${DR_RUN_ID}\"|--filter label=com.docker.compose.project=$viewer_project|" \
+            "$drfc_dir/scripts/viewer/start.sh" &&
+        python3 "$project_dir/scripts/viewer.py" "$drfc_dir/scripts/viewer/index.template.html" &&
         timeout 35s bash "$drfc_dir/scripts/viewer/start.sh"
     ) > "$viewer_log" 2>&1; then
         printf '::warning::DeepRacer viewer setup failed. See viewer.log.\n'
@@ -174,22 +192,40 @@ prepare() {
     sed -i 's|image: minio/minio:|image: deepracer-local/minio:|' "$drfc_dir/docker/docker-compose-local.yml"
     set_drfc_value system DR_MINIO_IMAGE "$minio_version"
     set_drfc_value system DR_CAMERA_KVS_ENABLE False
+    if [[ ${LIVE_VIEW:-false} == true ]]; then
+        set_drfc_value system DR_CAMERA_SUB_ENABLE True
+    fi
     set_drfc_value run DR_WORLD_NAME "$TRACK_ID"
-    set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "training-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-    cp "$project_dir/config/"{reward_function.py,model_metadata.json,hyperparameters.json} "$drfc_dir/custom_files/"
+    local run_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+    if [[ $RUN_MODE == evaluate ]]; then
+        set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "evaluation-$run_key"
+        set_drfc_value run DR_EVAL_NUMBER_OF_TRIALS "$EVAL_TRIALS"
+        set_drfc_value run DR_EVAL_IS_CONTINUOUS False
+        set_drfc_value run DR_EVAL_MAX_RESETS 0
+        if [[ ${EVAL_VIDEO:-false} == true ]]; then
+            set_drfc_value system DR_CAMERA_SUB_ENABLE True
+            set_drfc_value run DR_EVAL_SAVE_MP4 True
+        fi
+    else
+        set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "training-$run_key"
+        cp "$project_dir/config/"{reward_function.py,model_metadata.json,hyperparameters.json} "$drfc_dir/custom_files/"
+    fi
 
     if [[ -n ${RESUME_RUN_ID:-} ]]; then
         checkpoint_name "$resume_dir" || fail 'The selected artifact has no complete last checkpoint.'
         # The action space and network must match the source checkpoint.
-        if ! diff -q <(jq -S . "$resume_dir/model/model_metadata.json") \
-            <(jq -S . "$drfc_dir/custom_files/model_metadata.json") >/dev/null; then
-            fail 'For continuation, config/model_metadata.json must match the source model metadata.'
+        if [[ $RUN_MODE == train ]]; then
+            if ! diff -q <(jq -S . "$resume_dir/model/model_metadata.json") \
+                <(jq -S . "$drfc_dir/custom_files/model_metadata.json") >/dev/null; then
+                fail 'For continuation, config/model_metadata.json must match the source model metadata.'
+            fi
+            set_drfc_value run DR_LOCAL_S3_PRETRAINED True
         fi
-        set_drfc_value run DR_LOCAL_S3_PRETRAINED True
     fi
     cp "$drfc_dir/run.env" "$diagnostics_dir/run.env"
-    printf 'minutes=%s\nresume_run_id=%s\nresume_attempt=%s\n' \
-        "$TRAIN_MINUTES" "${RESUME_RUN_ID:-}" "$RESUME_ATTEMPT" > "$diagnostics_dir/request.txt"
+    printf 'mode=%s\nminutes=%s\nevaluation_trials=%s\nresume_run_id=%s\nresume_attempt=%s\n' \
+        "$RUN_MODE" "${TRAIN_MINUTES:-}" "${EVAL_TRIALS:-}" "${RESUME_RUN_ID:-}" "$RESUME_ATTEMPT" \
+        > "$diagnostics_dir/request.txt"
 
     activate_drfc
     local minio_container
@@ -205,10 +241,16 @@ prepare() {
         minio s3api create-bucket --bucket "$DR_LOCAL_S3_BUCKET" >/dev/null
     fi
     if [[ -n ${RESUME_RUN_ID:-} ]]; then
-        minio s3 sync "$resume_dir/model/" "s3://$DR_LOCAL_S3_BUCKET/$DR_LOCAL_S3_PRETRAINED_PREFIX/model/" \
+        local source_prefix="$DR_LOCAL_S3_PRETRAINED_PREFIX"
+        if [[ $RUN_MODE == evaluate ]]; then
+            source_prefix="$DR_LOCAL_S3_MODEL_PREFIX"
+        fi
+        minio s3 sync "$resume_dir/model/" "s3://$DR_LOCAL_S3_BUCKET/$source_prefix/model/" \
             --exclude '.lock' --exclude '.finished' --exclude '.ready' --no-progress
     fi
-    dr-upload-custom-files
+    if [[ $RUN_MODE == train ]]; then
+        dr-upload-custom-files
+    fi
 }
 
 train() {
@@ -263,6 +305,25 @@ train() {
     done
 }
 
+evaluate() {
+    activate_drfc
+    dr-start-evaluation -q
+    local simulator exit_code
+    simulator=$(docker ps -aq --filter "label=com.docker.compose.project=deepracer-eval-$DR_RUN_ID" \
+        --filter 'label=com.docker.compose.service=robomaker')
+    [[ -n $simulator ]] || fail 'DeepRacer did not create the evaluation simulator.'
+
+    docker logs --follow "$simulator" &
+    log_pid=$!
+    tunnel_pid=''
+    trap 'kill "$log_pid" ${tunnel_pid:+"$tunnel_pid"} 2>/dev/null || true' EXIT
+    if [[ ${LIVE_VIEW:-false} == true ]]; then
+        start_live_view || true
+    fi
+    exit_code=$(docker wait "$simulator")
+    [[ $exit_code == 0 ]] || fail "Evaluation simulator exited with status $exit_code."
+}
+
 collect() {
     mkdir -p "$diagnostics_dir"
     docker ps -a > "$diagnostics_dir/containers.txt" || true
@@ -275,6 +336,24 @@ collect() {
     [[ -f "$drfc_dir/run.env" && -f "$drfc_dir/system.env" ]] || return 0
     docker ps -q --filter 'label=com.docker.compose.project=s3' | grep -q . || return 0
     activate_drfc
+    if [[ $RUN_MODE == evaluate ]]; then
+        timeout 90s bash "$drfc_dir/scripts/evaluation/stop.sh" >> "$diagnostics_dir/cleanup.log" 2>&1 ||
+            printf '::warning::Evaluation shutdown did not finish. See cleanup.log.\n'
+        local result_uri="s3://$DR_LOCAL_S3_BUCKET/$DR_LOCAL_S3_MODEL_PREFIX/"
+        mkdir -p "$evaluation_dir"
+        local worker_log="$diagnostics_dir/deepracer-eval-$DR_RUN_ID-robomaker-1.log"
+        if [[ -s $worker_log ]]; then
+            cp "$worker_log" "$evaluation_dir/robomaker.log"
+        fi
+        minio s3 sync "$result_uri" "$evaluation_dir/" --exclude '*' \
+            --include 'metrics/evaluation/*.json' --include 'evaluation-*/*' --include 'mp4/*.mp4' --no-progress ||
+            printf '::warning::Some evaluation objects could not be downloaded from MinIO.\n'
+        python3 "$project_dir/scripts/evaluation_analysis.py" "$evaluation_dir"
+        if [[ -n $(find "$evaluation_dir" -type f -size +0c -print -quit) ]]; then
+            printf 'evaluation=true\n' >> "$GITHUB_OUTPUT"
+        fi
+        return
+    fi
     timeout 90s bash "$drfc_dir/scripts/training/stop.sh" >> "$diagnostics_dir/cleanup.log" 2>&1 ||
         printf '::warning::Upstream shutdown did not finish. See cleanup.log.\n'
 
@@ -298,6 +377,19 @@ collect() {
 }
 
 summary() {
+    if [[ $RUN_MODE == evaluate ]]; then
+        local report_status=0
+        python3 "$project_dir/scripts/evaluation_report.py" "$evaluation_dir" \
+            "$TRACK_ID" "$RESUME_RUN_ID" "$RESUME_ATTEMPT" "$EVAL_TRIALS" >> "$GITHUB_STEP_SUMMARY" || report_status=$?
+        if [[ -n ${EVALUATION_URL:-} ]]; then
+            printf '\n[下载评估包](%s)\n' "$EVALUATION_URL" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [[ ${EVAL_VIDEO:-false} == true ]] &&
+            { [[ ! -d "$evaluation_dir/mp4" ]] || [[ -z $(find "$evaluation_dir/mp4" -name '*.mp4' -size +0c -print -quit) ]]; }; then
+            printf '\n本次评估没有导出 MP4。可在评估日志中检查录像保存过程。\n' >> "$GITHUB_STEP_SUMMARY"
+        fi
+        return "$report_status"
+    fi
     {
         printf '## DeepRacer 训练\n\n'
         printf -- '- 赛道 `%s`，训练时间上限 %s 分钟\n' "$TRACK_ID" "$TRAIN_MINUTES"
@@ -313,15 +405,17 @@ summary() {
     } >> "$GITHUB_STEP_SUMMARY"
 }
 
+RUN_MODE=${RUN_MODE:-train}
 case "${1:-}" in
     validate) validate ;;
     install-tunnel) install_tunnel ;;
-    prepare|train|collect|summary)
+    prepare|train|evaluate|collect|summary)
         : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
         diagnostics_dir="$RUNNER_TEMP/deepracer-diagnostics"
         model_dir="$RUNNER_TEMP/deepracer-model"
+        evaluation_dir="$RUNNER_TEMP/deepracer-evaluation"
         resume_dir="$RUNNER_TEMP/deepracer-resume"
         "$1"
         ;;
-    *) fail 'Usage: train.sh {validate|prepare|train|collect|summary|install-tunnel}' ;;
+    *) fail 'Usage: train.sh {validate|prepare|train|evaluate|collect|summary|install-tunnel}' ;;
 esac
