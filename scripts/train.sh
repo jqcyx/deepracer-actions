@@ -12,6 +12,8 @@ fail() {
 validate() {
     case "$RUN_MODE" in
         train)
+    [[ ${TRAIN_MINUTES:-} =~ ^[1-9][0-9]{1,2}$ ]] && (( TRAIN_MINUTES <= 300 )) ||
+        fail 'minutes must be an integer from 10 to 300.'
             [[ ${TRAIN_MINUTES:-} =~ ^[1-9][0-9]{1,2}$ ]] && (( TRAIN_MINUTES <= 300 )) ||
                 fail 'minutes must be an integer from 10 to 300.' ;;
         evaluate)
@@ -30,11 +32,34 @@ validate() {
         fail 'resume_attempt must be a positive integer.'
 
     [[ $RUN_MODE == train ]] || return 0
+    load_training_config
     local file
     for file in hyperparameters.json model_metadata.json; do
         jq -e 'type == "object"' "$project_dir/config/$file" >/dev/null
+    for file in "$action_file" "$hyperparameter_file"; do
+        jq -es 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null ||
+            fail "Expected one JSON object in ${file#"$project_dir/"}."
     done
     python3 -m py_compile "$project_dir/config/reward_function.py"
+    python3 -m py_compile "$reward_file"
+}
+
+config_file() {
+    local input="$1" name="$2" directory="$3" extension="$4" default_file="$5"
+    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] ||
+        fail "$input must be a file name without an extension, using letters, digits, hyphens or underscores."
+    local relative_path="config/$directory/$name.$extension"
+    if [[ $name == default ]]; then
+        relative_path="config/$default_file"
+    fi
+    [[ -f "$project_dir/$relative_path" ]] || fail "$input could not find $relative_path."
+    printf '%s\n' "$project_dir/$relative_path"
+}
+
+load_training_config() {
+    reward_file=$(config_file reward_function "$REWARD_CONFIG" rewards py reward_function.py)
+    action_file=$(config_file action_space "$ACTION_CONFIG" action-spaces json model_metadata.json)
+    hyperparameter_file=$(config_file hyperparameters "$HYPERPARAMETER_CONFIG" hyperparameters json hyperparameters.json)
 }
 
 set_drfc_value() {
@@ -107,6 +132,7 @@ start_live_view() {
 
     local viewer_log="$diagnostics_dir/viewer.log"
     local tunnel_log="$diagnostics_dir/cloudflared.log"
+    # Bind the web viewer to loopback and forward MJPEG frames as they arrive.
     local viewer_project="deepracer-$DR_RUN_ID"
     if [[ $RUN_MODE == evaluate ]]; then
         viewer_project="deepracer-eval-$DR_RUN_ID"
@@ -160,6 +186,23 @@ checkpoint_name() {
 
 prepare() {
     mkdir -p "$diagnostics_dir"
+    if [[ $RUN_MODE == train ]]; then
+        load_training_config
+        mkdir -p "$diagnostics_dir/config"
+        cp "$reward_file" "$diagnostics_dir/config/reward_function.py"
+        cp "$action_file" "$diagnostics_dir/config/model_metadata.json"
+        cp "$hyperparameter_file" "$diagnostics_dir/config/hyperparameters.json"
+        printf '%s\n' "${reward_file#"$project_dir/"}" "${action_file#"$project_dir/"}" \
+            "${hyperparameter_file#"$project_dir/"}" > "$diagnostics_dir/config/sources.txt"
+    fi
+    if [[ -n ${RESUME_RUN_ID:-} ]]; then
+        checkpoint_name "$resume_dir" || fail 'The selected artifact has no complete last checkpoint.'
+        if [[ $RUN_MODE == train ]] &&
+            ! jq -es --slurpfile source "$resume_dir/model/model_metadata.json" \
+                'length == 1 and $source == .' "$action_file" >/dev/null; then
+            fail "For continuation, action_space=$ACTION_CONFIG must match the source model metadata."
+        fi
+    fi
     {
         git -C "$project_dir" rev-parse HEAD
         git -C "$drfc_dir" rev-parse HEAD
@@ -196,6 +239,15 @@ prepare() {
         set_drfc_value system DR_CAMERA_SUB_ENABLE True
     fi
     set_drfc_value run DR_WORLD_NAME "$TRACK_ID"
+    set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "training-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+    cp "$project_dir/config/"{reward_function.py,model_metadata.json,hyperparameters.json} "$drfc_dir/custom_files/"
+
+    if [[ -n ${RESUME_RUN_ID:-} ]]; then
+        checkpoint_name "$resume_dir" || fail 'The selected artifact has no complete last checkpoint.'
+        # The action space and network must match the source checkpoint.
+        if ! diff -q <(jq -S . "$resume_dir/model/model_metadata.json") \
+            <(jq -S . "$drfc_dir/custom_files/model_metadata.json") >/dev/null; then
+            fail 'For continuation, config/model_metadata.json must match the source model metadata.'
     local run_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
     if [[ $RUN_MODE == evaluate ]]; then
         set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "evaluation-$run_key"
@@ -208,21 +260,15 @@ prepare() {
         fi
     else
         set_drfc_value run DR_LOCAL_S3_MODEL_PREFIX "training-$run_key"
-        cp "$project_dir/config/"{reward_function.py,model_metadata.json,hyperparameters.json} "$drfc_dir/custom_files/"
-    fi
-
-    if [[ -n ${RESUME_RUN_ID:-} ]]; then
-        checkpoint_name "$resume_dir" || fail 'The selected artifact has no complete last checkpoint.'
-        # The action space and network must match the source checkpoint.
-        if [[ $RUN_MODE == train ]]; then
-            if ! diff -q <(jq -S . "$resume_dir/model/model_metadata.json") \
-                <(jq -S . "$drfc_dir/custom_files/model_metadata.json") >/dev/null; then
-                fail 'For continuation, config/model_metadata.json must match the source model metadata.'
-            fi
+        cp "$diagnostics_dir/config/"{reward_function.py,model_metadata.json,hyperparameters.json} "$drfc_dir/custom_files/"
+        if [[ -n ${RESUME_RUN_ID:-} ]]; then
+        set_drfc_value run DR_LOCAL_S3_PRETRAINED True
             set_drfc_value run DR_LOCAL_S3_PRETRAINED True
         fi
     fi
     cp "$drfc_dir/run.env" "$diagnostics_dir/run.env"
+    printf 'minutes=%s\nresume_run_id=%s\nresume_attempt=%s\n' \
+        "$TRAIN_MINUTES" "${RESUME_RUN_ID:-}" "$RESUME_ATTEMPT" > "$diagnostics_dir/request.txt"
     printf 'mode=%s\nminutes=%s\nevaluation_trials=%s\nresume_run_id=%s\nresume_attempt=%s\n' \
         "$RUN_MODE" "${TRAIN_MINUTES:-}" "${EVAL_TRIALS:-}" "${RESUME_RUN_ID:-}" "$RESUME_ATTEMPT" \
         > "$diagnostics_dir/request.txt"
@@ -245,10 +291,12 @@ prepare() {
         if [[ $RUN_MODE == evaluate ]]; then
             source_prefix="$DR_LOCAL_S3_MODEL_PREFIX"
         fi
+        minio s3 sync "$resume_dir/model/" "s3://$DR_LOCAL_S3_BUCKET/$DR_LOCAL_S3_PRETRAINED_PREFIX/model/" \
         minio s3 sync "$resume_dir/model/" "s3://$DR_LOCAL_S3_BUCKET/$source_prefix/model/" \
             --exclude '.lock' --exclude '.finished' --exclude '.ready' --no-progress
     fi
     if [[ $RUN_MODE == train ]]; then
+    dr-upload-custom-files
         dr-upload-custom-files
     fi
 }
@@ -365,6 +413,8 @@ collect() {
     # Keep metrics available even if the run ended before a checkpoint was recorded.
     if [[ -d "$model_dir/metrics" ]]; then
         cp -r "$model_dir/metrics" "$diagnostics_dir/metrics"
+        python3 "$project_dir/scripts/training_graph.py" "$model_dir" "$diagnostics_dir" ||
+            printf '::warning::Could not generate the training graph. Raw training metrics were preserved.\n'
     fi
 
     local name_of_checkpoint
@@ -393,6 +443,11 @@ summary() {
     {
         printf '## DeepRacer 训练\n\n'
         printf -- '- 赛道 `%s`，训练时间上限 %s 分钟\n' "$TRACK_ID" "$TRAIN_MINUTES"
+        printf -- '- 奖励函数 `%s`，动作空间 `%s`，超参数 `%s`\n' \
+            "$REWARD_CONFIG" "$ACTION_CONFIG" "$HYPERPARAMETER_CONFIG"
+        if [[ -n ${LOGS_URL:-} && -f "$diagnostics_dir/training-graph.html" ]]; then
+            printf -- '- [下载训练趋势图和 CSV](%s)\n' "$LOGS_URL"
+        fi
         if [[ -n ${RESUME_RUN_ID:-} ]]; then
             printf -- '- 续训来源 Run ID `%s`，第 %s 次尝试\n' "$RESUME_RUN_ID" "$RESUME_ATTEMPT"
         fi
@@ -406,9 +461,13 @@ summary() {
 }
 
 RUN_MODE=${RUN_MODE:-train}
+REWARD_CONFIG=${REWARD_CONFIG:-default}
+ACTION_CONFIG=${ACTION_CONFIG:-default}
+HYPERPARAMETER_CONFIG=${HYPERPARAMETER_CONFIG:-default}
 case "${1:-}" in
     validate) validate ;;
     install-tunnel) install_tunnel ;;
+    prepare|train|collect|summary)
     prepare|train|evaluate|collect|summary)
         : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
         diagnostics_dir="$RUNNER_TEMP/deepracer-diagnostics"
@@ -417,5 +476,6 @@ case "${1:-}" in
         resume_dir="$RUNNER_TEMP/deepracer-resume"
         "$1"
         ;;
+    *) fail 'Usage: train.sh {validate|prepare|train|collect|summary|install-tunnel}' ;;
     *) fail 'Usage: train.sh {validate|prepare|train|evaluate|collect|summary|install-tunnel}' ;;
 esac
