@@ -139,6 +139,7 @@ start_live_view() {
             "$drfc_dir/scripts/viewer/start.sh"
     ) > "$viewer_log" 2>&1; then
         printf '::warning::Training chart setup failed. See viewer.log.\n'
+        tail -n 15 "$viewer_log"
         return 1
     fi
     # Point the upstream viewer at the active Compose project and stream frames without buffering.
@@ -152,26 +153,65 @@ start_live_view() {
         timeout 35s bash "$drfc_dir/scripts/viewer/start.sh"
     ) >> "$viewer_log" 2>&1; then
         printf '::warning::DeepRacer viewer setup failed. See viewer.log.\n'
+        tail -n 15 "$viewer_log"
         return 1
     fi
 
-    "$RUNNER_TEMP/deepracer-cloudflared" tunnel --no-autoupdate --protocol http2 \
-        --url "http://127.0.0.1:$DR_WEBVIEWER_PORT" > "$tunnel_log" 2>&1 &
-    tunnel_pid=$!
+    local origin="http://127.0.0.1:$DR_WEBVIEWER_PORT"
+    if ! curl --fail --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 \
+        --max-time 3 "$origin/" >/dev/null; then
+        printf '::warning::The local viewer did not respond on port %s.\n' "$DR_WEBVIEWER_PORT"
+        tail -n 15 "$viewer_log"
+        return 1
+    fi
 
-    local deadline=$(( SECONDS + 45 ))
-    local url
+    printf 'Starting Cloudflare Quick Tunnel for the DeepRacer viewer.\n'
+    local deadline=$(( SECONDS + 90 ))
+    local attempt url='' retry_delay
+    : > "$tunnel_log"
+    for attempt in 1 2 3; do
+        printf 'Quick Tunnel provisioning attempt %s of 3.\n' "$attempt" >> "$tunnel_log"
+        "$RUNNER_TEMP/deepracer-cloudflared" tunnel --no-autoupdate --protocol http2 \
+            --url "$origin" >> "$tunnel_log" 2>&1 &
+        tunnel_pid=$!
+        while (( SECONDS < deadline )) && kill -0 "$tunnel_pid" 2>/dev/null; do
+            url=$(grep -oEm1 'https://[a-z0-9-]+\.trycloudflare\.com' "$tunnel_log" || true)
+            [[ -z $url ]] || break
+            sleep 2
+        done
+        # Retry provisioning only if cloudflared exited and this attempt received HTTP 429.
+        if [[ -n $url ]] || kill -0 "$tunnel_pid" 2>/dev/null; then
+            break
+        fi
+        wait "$tunnel_pid" || true
+        tunnel_pid=''
+        retry_delay=$(( attempt * 10 ))
+        if (( attempt == 3 || SECONDS + retry_delay >= deadline )) ||
+            ! tail -n 1 "$tunnel_log" | grep -Fq 'quick tunnel provisioning failed with status 429:'; then
+            break
+        fi
+        printf 'Cloudflare Quick Tunnel provisioning returned HTTP 429. Retrying in %s seconds.\n' "$retry_delay"
+        sleep "$retry_delay"
+    done
+
+    if [[ -n $url ]]; then
+        url="$url/?camera=main_camera"
+        printf '::notice title=Live DeepRacer viewer::%s\n' "$url"
+    fi
     while (( SECONDS < deadline )) && kill -0 "$tunnel_pid" 2>/dev/null; do
-        url=$(grep -oEm1 'https://[a-z0-9-]+\.trycloudflare\.com' "$tunnel_log" || true)
-        if [[ -n $url ]] && curl --fail --silent --max-time 3 "$url/" >/dev/null; then
-            # The unadorned follow camera works with AWS Kinesis disabled.
-            url="$url/?camera=main_camera"
+        if [[ -n $url ]] && curl --fail --silent --max-time 3 "$url" >/dev/null; then
             printf 'Live DeepRacer viewer: %s\n' "$url"
             return 0
         fi
         sleep 2
     done
+    if [[ -n $url ]] && kill -0 "$tunnel_pid" 2>/dev/null; then
+        printf '::warning::Viewer URL was assigned but the runner could not verify it yet. Try %s\n' "$url"
+        tail -n 15 "$tunnel_log"
+        return 0
+    fi
     printf '::warning::Cloudflare Quick Tunnel did not become ready. See cloudflared.log.\n'
+    tail -n 15 "$tunnel_log"
     return 1
 }
 
