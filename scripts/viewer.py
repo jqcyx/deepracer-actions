@@ -32,9 +32,10 @@ def configure_viewer(template, show_training_graph=False):
             if (!worker) return
             const pending = candidateCameras.filter(cam => !cameras.includes(cam))
             await Promise.all(pending.map(async cam => {
-                const query = new URLSearchParams({topic: cam.topic, width: 160, quality: 40})
+                // SimApp's web_video_server expects literal slashes in the topic, as /stream does.
+                const snapshotUrl = '/' + worker + '/snapshot?topic=' + cam.topic + '&width=160&quality=40'
                 try {
-                    const response = await fetch('/' + worker + '/snapshot?' + query, {
+                    const response = await fetch(snapshotUrl, {
                         cache: 'no-store', signal: AbortSignal.timeout(3500),
                     })
                     if (response.ok && response.headers.get('Content-Type')?.startsWith('image/')) {
@@ -60,21 +61,44 @@ def configure_viewer(template, show_training_graph=False):
 ''' + html[end:]
     html = html.replace('location.href = url.href',
                         "window.history.replaceState({}, '', url.href)\n                buildElements()")
-    if show_training_graph:
-        html = html.replace('<head>', '<head>\n    <meta name="viewport" content="width=device-width, initial-scale=1">', 1)
-        html = html.replace('</style>', '''
-        .training-view { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
-                         align-items: start; gap: 16px; padding: 16px; }
-        .training-view #main-container { min-width: 0; padding: 0; }
-        .training-view .robo-maker, .training-view .card { min-width: 0; max-width: 100%; }
-        .training-view .card-img { max-width: 100%; height: auto; }
-        .training-view iframe { width: 100%; height: 575px; border: 0; border-radius: 10px; }
-        @media (max-width: 950px) { .training-view { grid-template-columns: minmax(0, 1fr); } }
+    html = html.replace('<head>', '<head>\n    <meta name="viewport" content="width=device-width, initial-scale=1">', 1)
+    html = html.replace('roboMaker.appendChild(roboMakerTitle)',
+                        'if (robomakerContainers.length > 1) roboMaker.appendChild(roboMakerTitle)', 1)
+    html = html.replace('image.style.width = validatedWidth', 'frame.style.width = validatedWidth', 1)
+    html = html.replace('const image = document.createElement(\'img\')', '''const frame = document.createElement('div')
+                                frame.className = 'camera-frame'
+                                if (camera.id === 'main_camera') frame.classList.add('camera-frame--follow')
+                                const image = document.createElement('img')''', 1)
+    html = html.replace('div.appendChild(image)', 'frame.appendChild(image)\n                                div.appendChild(frame)', 1)
+    html = html.replace('</style>', '''
+        .container { position: static; }
+        .navbar { position: static; flex-wrap: wrap; align-items: center; gap: 8px 24px;
+                  padding: 12px clamp(12px, 3vw, 32px); }
+        h1.navbar-header { padding: 0; overflow-wrap: anywhere; }
+        .select-options { flex-wrap: wrap; gap: 8px 16px; }
+        .select { margin: 0; }
+        .select input { width: 64px; }
+        .viewer-content { width: min(calc(100% - 32px), 1080px); margin: 24px auto 40px;
+                          display: grid; gap: 24px; }
+        #main-container { min-width: 0; padding: 0; }
+        .robo-maker { min-width: 0; max-width: 100%; box-sizing: border-box;
+                      border: 1px solid #384455; padding: 12px; margin: 0; }
+        .robo-camera-group { justify-content: center; gap: 12px; }
+        .card { max-width: 100%; margin: 0; box-shadow: none; }
+        .card h3 { margin: 0 0 8px; font-size: 1rem; }
+        .camera-frame { max-width: 100%; overflow: hidden; border-radius: 8px; }
+        .camera-frame .card-img { display: block; width: 100%; height: auto; }
+        /* The 4:3 follow feed has a top band about 16% of its height. */
+        .camera-frame--follow .card-img { margin-top: -12%; }
+        .viewer-content iframe { display: block; width: 100%; height: 575px; border: 0; border-radius: 10px; }
+        @media (max-width: 480px) { .viewer-content iframe { height: 620px; } }
     </style>''', 1)
-        camera_container = '        <div id="main-container">\n        </div>'
-        html = html.replace(camera_container, '''        <div class="training-view">
-            <div id="main-container"></div>
-            <iframe src="/training-graph/" title="实时训练奖励趋势"></iframe>
+    graph = ''
+    if show_training_graph:
+        graph = '\n            <iframe src="/training-graph/" title="实时训练奖励趋势"></iframe>'
+    camera_container = '        <div id="main-container">\n        </div>'
+    html = html.replace(camera_container, f'''        <div class="viewer-content">
+            <div id="main-container"></div>{graph}
         </div>''', 1)
     template.write_text(html, encoding='utf-8')
 
