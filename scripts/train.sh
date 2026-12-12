@@ -130,6 +130,16 @@ start_live_view() {
     local viewer_project="deepracer-$DR_RUN_ID"
     if [[ $RUN_MODE == evaluate ]]; then
         viewer_project="deepracer-eval-$DR_RUN_ID"
+    elif ! (
+        mkdir -p "$live_graph_dir" &&
+        python3 "$project_dir/scripts/training_graph.py" "$live_metrics_dir" "$live_graph_dir" --live &&
+        printf '      - ${DR_DIR}/tmp/live-training-graph:/usr/share/nginx/html/training-graph:ro\n' \
+            >> "$drfc_dir/docker/docker-compose-webviewer.yml" &&
+        sed -i '/^  listen 80;$/a\  location /training-graph/ { root /usr/share/nginx/html; add_header Cache-Control no-store; }' \
+            "$drfc_dir/scripts/viewer/start.sh"
+    ) > "$viewer_log" 2>&1; then
+        printf '::warning::Training chart setup failed. See viewer.log.\n'
+        return 1
     fi
     # Point the upstream viewer at the active Compose project and stream frames without buffering.
     if ! (
@@ -138,9 +148,9 @@ start_live_view() {
         sed -i '/^  listen 80;$/a\  proxy_buffering off;' "$drfc_dir/scripts/viewer/start.sh" &&
         sed -i "s|--filter name=\"deepracer-\${DR_RUN_ID}\"|--filter label=com.docker.compose.project=$viewer_project|" \
             "$drfc_dir/scripts/viewer/start.sh" &&
-        python3 "$project_dir/scripts/viewer.py" "$drfc_dir/scripts/viewer/index.template.html" &&
+        python3 "$project_dir/scripts/viewer.py" "$drfc_dir/scripts/viewer/index.template.html" "$RUN_MODE" &&
         timeout 35s bash "$drfc_dir/scripts/viewer/start.sh"
-    ) > "$viewer_log" 2>&1; then
+    ) >> "$viewer_log" 2>&1; then
         printf '::warning::DeepRacer viewer setup failed. See viewer.log.\n'
         return 1
     fi
@@ -163,6 +173,20 @@ start_live_view() {
     done
     printf '::warning::Cloudflare Quick Tunnel did not become ready. See cloudflared.log.\n'
     return 1
+}
+
+publish_live_training_graph() {
+    local metrics_uri="s3://$DR_LOCAL_S3_BUCKET/$DR_LOCAL_S3_METRICS_PREFIX/TrainingMetrics.json"
+    local checkpoint_uri="s3://$DR_LOCAL_S3_BUCKET/$DR_LOCAL_S3_MODEL_PREFIX/model/deepracer_checkpoints.json"
+    local -a s3=(timeout 6s aws --profile "$DR_LOCAL_S3_PROFILE" --endpoint-url "$DR_LOCAL_S3_ENDPOINT_URL" s3 cp --no-progress)
+    mkdir -p "$live_metrics_dir/metrics" "$live_metrics_dir/model"
+    while true; do
+        if "${s3[@]}" "$metrics_uri" "$live_metrics_dir/metrics/TrainingMetrics.json" >/dev/null 2>&1; then
+            "${s3[@]}" "$checkpoint_uri" "$live_metrics_dir/model/deepracer_checkpoints.json" >/dev/null 2>&1 || true
+            python3 "$project_dir/scripts/training_graph.py" "$live_metrics_dir" "$live_graph_dir" --live
+        fi
+        sleep 10
+    done
 }
 
 checkpoint_name() {
@@ -297,7 +321,8 @@ train() {
     docker logs --follow "$coach" &
     log_pid=$!
     tunnel_pid=''
-    trap 'kill "$log_pid" ${tunnel_pid:+"$tunnel_pid"} 2>/dev/null || true' EXIT
+    metrics_pid=''
+    trap 'kill "$log_pid" ${tunnel_pid:+"$tunnel_pid"} ${metrics_pid:+"$metrics_pid"} 2>/dev/null || true' EXIT
 
     while true; do
         read -r status exit_code <<< "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$coach")"
@@ -318,8 +343,9 @@ train() {
             if [[ -n $trainer ]]; then
                 training_deadline=$(( SECONDS + 60 * TRAIN_MINUTES ))
                 printf 'SageMaker Local has started. Training budget: %s minutes.\n' "$TRAIN_MINUTES"
-                if [[ ${LIVE_VIEW:-false} == true ]]; then
-                    start_live_view || true
+                if [[ ${LIVE_VIEW:-false} == true ]] && start_live_view; then
+                    publish_live_training_graph > "$diagnostics_dir/live-graph.log" 2>&1 &
+                    metrics_pid=$!
                 fi
             elif (( SECONDS >= startup_deadline )); then
                 fail 'SageMaker Local did not start within eight minutes.'
@@ -451,6 +477,8 @@ case "${1:-}" in
         diagnostics_dir="$RUNNER_TEMP/deepracer-diagnostics"
         model_dir="$RUNNER_TEMP/deepracer-model"
         evaluation_dir="$RUNNER_TEMP/deepracer-evaluation"
+        live_graph_dir="$drfc_dir/tmp/live-training-graph"
+        live_metrics_dir="$RUNNER_TEMP/deepracer-live-metrics"
         resume_dir="$RUNNER_TEMP/deepracer-resume"
         "$1"
         ;;

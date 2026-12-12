@@ -16,6 +16,11 @@
     label { display: flex; gap: 10px; padding: 10px 0; align-items: center; border-bottom: 1px solid #e4e9ee; font-size: 0.92rem; }
     label span { width: 12px; font-size: 16px; }
     output { display: block; min-height: 1.5em; color: #354657; margin-top: 16px; font-variant-numeric: tabular-nums; }
+    body:has(main[data-live]) { background: transparent; padding: 0; }
+    [data-live] .chart { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    [data-live] canvas { height: 320px; }
+    [data-live] fieldset { display: flex; flex-wrap: wrap; gap: 0 14px; }
+    [data-live] header a { display: none; }
     @media (max-width: 750px) { .chart { grid-template-columns: minmax(0, 1fr); gap: 4px; } }
 </style>
 <main>
@@ -31,7 +36,7 @@
 </main>
 <script id="training-points" type="application/json"><!--TRAINING_POINTS--></script>
 <script>
-    const points = JSON.parse(document.getElementById('training-points').textContent);
+    let points = JSON.parse(document.getElementById('training-points').textContent);
     const canvas = document.getElementById('plot');
     const details = document.getElementById('details');
     const legend = document.getElementById('legend');
@@ -64,6 +69,13 @@
         canvas.height = height * scale;
         const ctx = canvas.getContext('2d');
         ctx.scale(scale, scale);
+        if (points.length === 0) {
+            ctx.fillStyle = '#465567';
+            ctx.font = '14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('等待首批训练指标', width / 2, height / 2);
+            return;
+        }
         const left = 64, right = width - 67, top = 36, bottom = height - 48;
         const x = index => points.length === 1 ? (left + right) / 2 : left + index * (right - left) / (points.length - 1);
         const minimum = Math.min(0, ...points.map(point => point.training_reward));
@@ -139,6 +151,7 @@
     }
 
     canvas.addEventListener('pointermove', event => {
+        if (points.length === 0) return;
         const fraction = (event.offsetX - 64) / Math.max(1, canvas.clientWidth - 131);
         const next = Math.max(0, Math.min(points.length - 1, Math.round(fraction * (points.length - 1))));
         if (next !== selected) {
@@ -147,4 +160,24 @@
         }
     });
     new ResizeObserver(redraw).observe(canvas);
+
+    async function refresh() {
+        try {
+            const response = await fetch('points.json', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+            if (response.ok) {
+                const latest = await response.json();
+                if (Array.isArray(latest) && latest.length > 0) {
+                    const followLatest = selected === points.length - 1;
+                    points = latest;
+                    selected = followLatest ? points.length - 1 : Math.min(selected, points.length - 1);
+                    redraw();
+                }
+            }
+        } catch {
+            // Keep the last plotted metrics when a refresh fails.
+        }
+        setTimeout(refresh, 5000);
+    }
+
+    if (document.querySelector('main[data-live]')) refresh();
 </script>

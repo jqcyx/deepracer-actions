@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 
 
-def configure_viewer(template):
+def configure_viewer(template, show_training_graph=False):
     html = template.read_text(encoding='utf-8')
     html = html.replace("'kvs_stream'", "'main_camera'")
     html = html.replace('var cameras = [', 'const candidateCameras = [', 1)
@@ -60,8 +60,24 @@ def configure_viewer(template):
 ''' + html[end:]
     html = html.replace('location.href = url.href',
                         "window.history.replaceState({}, '', url.href)\n                buildElements()")
+    if show_training_graph:
+        html = html.replace('<head>', '<head>\n    <meta name="viewport" content="width=device-width, initial-scale=1">', 1)
+        html = html.replace('</style>', '''
+        .training-view { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+                         align-items: start; gap: 16px; padding: 16px; }
+        .training-view #main-container { min-width: 0; padding: 0; }
+        .training-view .robo-maker, .training-view .card { min-width: 0; max-width: 100%; }
+        .training-view .card-img { max-width: 100%; height: auto; }
+        .training-view iframe { width: 100%; height: 575px; border: 0; border-radius: 10px; }
+        @media (max-width: 950px) { .training-view { grid-template-columns: minmax(0, 1fr); } }
+    </style>''', 1)
+        camera_container = '        <div id="main-container">\n        </div>'
+        html = html.replace(camera_container, '''        <div class="training-view">
+            <div id="main-container"></div>
+            <iframe src="/training-graph/" title="实时训练奖励趋势"></iframe>
+        </div>''', 1)
     template.write_text(html, encoding='utf-8')
 
 
 if __name__ == '__main__':
-    configure_viewer(Path(sys.argv[1]))
+    configure_viewer(Path(sys.argv[1]), show_training_graph=sys.argv[2:] == ['train'])

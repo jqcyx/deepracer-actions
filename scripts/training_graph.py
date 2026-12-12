@@ -40,20 +40,28 @@ def summarize(records, best_time):
 
 
 def main():
-    model_dir, report_dir = map(Path, sys.argv[1:])
+    model_dir, report_dir = map(Path, sys.argv[1:3])
+    live = sys.argv[3:] == ['--live']
     metrics = model_dir / 'metrics' / 'TrainingMetrics.json'
     if not metrics.is_file():
-        print('No TrainingMetrics.json was exported. The training chart is unavailable.')
+        if not live:
+            print('No TrainingMetrics.json was exported. The training chart is unavailable.')
+            return
+        points = []
+    else:
+        points = read_points(metrics, model_dir / 'model' / 'deepracer_checkpoints.json')
+
+    template = Path(__file__).with_name('training_graph.html')
+    if live:
+        page = report_dir / 'index.html'
+        if not page.exists():
+            html = template.read_text(encoding='utf-8').replace('<!--TRAINING_POINTS-->', '[]')
+            page.write_text(html.replace('<main>', '<main data-live>'), encoding='utf-8')
+        temporary = report_dir / 'points.json.tmp'
+        temporary.write_text(json.dumps(points, allow_nan=False), encoding='utf-8')
+        temporary.replace(report_dir / 'points.json')
         return
 
-    checkpoint_index = model_dir / 'model' / 'deepracer_checkpoints.json'
-    best_time = float('-inf')
-    if checkpoint_index.is_file():
-        best = json.loads(checkpoint_index.read_text(encoding='utf-8')).get('best_checkpoint') or {}
-        if best.get('name') and isinstance(best.get('time_stamp'), (int, float)):
-            best_time = round(best['time_stamp'] * 1000)
-
-    points = summarize(json.loads(metrics.read_text(encoding='utf-8'))['metrics'], best_time)
     if not points:
         print('No completed training episodes were available for the chart.')
         return
@@ -63,11 +71,20 @@ def main():
         writer.writeheader()
         writer.writerows(points)
 
-    template = Path(__file__).with_name('training_graph.html').read_text(encoding='utf-8')
     (report_dir / 'training-graph.html').write_text(
-        template.replace('<!--TRAINING_POINTS-->', json.dumps(points, allow_nan=False)),
+        template.read_text(encoding='utf-8').replace('<!--TRAINING_POINTS-->', json.dumps(points, allow_nan=False)),
         encoding='utf-8',
     )
+
+
+def read_points(metrics, checkpoint_index):
+    best_time = float('-inf')
+    if checkpoint_index.is_file():
+        best = json.loads(checkpoint_index.read_text(encoding='utf-8')).get('best_checkpoint') or {}
+        if best.get('name') and isinstance(best.get('time_stamp'), (int, float)):
+            best_time = round(best['time_stamp'] * 1000)
+
+    return summarize(json.loads(metrics.read_text(encoding='utf-8'))['metrics'], best_time)
 
 
 if __name__ == '__main__':
