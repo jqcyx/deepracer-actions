@@ -1,17 +1,19 @@
 {
-  "action_space": {
-    "speed": {
-      "low": 1.4,
-      "high": 4
-    },
-    "steering_angle": {
-      "low": -30,
-      "high": 30
-    }
-  },
+  "action_space": [
+    {"steering_angle": -30, "speed": 1.5, "index": 0},
+    {"steering_angle": -30, "speed": 2.0, "index": 1},
+    {"steering_angle": -15, "speed": 2.5, "index": 2},
+    {"steering_angle": -15, "speed": 3.0, "index": 3},
+    {"steering_angle": 0, "speed": 3.0, "index": 4},
+    {"steering_angle": 0, "speed": 4.0, "index": 5},
+    {"steering_angle": 15, "speed": 2.5, "index": 6},
+    {"steering_angle": 15, "speed": 3.0, "index": 7},
+    {"steering_angle": 30, "speed": 1.5, "index": 8},
+    {"steering_angle": 30, "speed": 2.0, "index": 9}
+  ],
   "sensor": ["FRONT_FACING_CAMERA"],
   "neural_network": "DEEP_CONVOLUTIONAL_NETWORK_SHALLOW",
   "training_algorithm": "clipped_ppo",
-  "action_space_type": "continuous",
+  "action_space_type": "discrete",
   "version": "5"
 }

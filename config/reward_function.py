@@ -1,26 +1,35 @@
-import math
+"""Reward for re:Invent 2018, adapted from henry2-9/AWS-DeepRacer v1.3."""
 
 
 def reward_function(params):
-    EPS = 1e-3
+    minimum_reward = 1e-3
+    if params.get("is_offtrack", False) or not params["all_wheels_on_track"]:
+        return minimum_reward
 
-    if params["is_offtrack"]:
-        return EPS
+    distance_from_center = params["distance_from_center"]
+    track_width = params["track_width"]
+    speed = params["speed"]
+    steering = abs(params["steering_angle"])
 
-    previous_index, next_index = params["closest_waypoints"]
-    previous_point = params["waypoints"][previous_index]
-    next_point = params["waypoints"][next_index]
+    if distance_from_center <= 0.10 * track_width:
+        reward = 1.0
+    elif distance_from_center <= 0.25 * track_width:
+        reward = 0.5
+    elif distance_from_center <= 0.50 * track_width:
+        reward = 0.1
+    else:
+        return minimum_reward
 
-    track_direction = math.atan2(
-        next_point[1] - previous_point[1],
-        next_point[0] - previous_point[0],
-    )
-    heading = math.radians(params["heading"])
-    forward_speed = params["speed"] * math.cos(heading - track_direction)
+    if steering < 5:
+        reward *= 1.4
+    elif steering >= 15:
+        reward *= 0.8
 
-    reward = max(EPS, forward_speed)
-
-    if params["progress"] >= 100.0:
-        reward += 1000.0 / max(1, params["steps"])
+    if speed >= 3.0 and steering < 10:
+        reward *= 1.5
+    elif speed <= 2.0 and steering > 15:
+        reward *= 1.2
+    else:
+        reward *= 0.9
 
     return float(reward)
