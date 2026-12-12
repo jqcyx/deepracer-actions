@@ -1,10 +1,27 @@
 name: DeepRacer Training
 run-name: >-
-  DeepRacer · ${{ inputs.track }} · ${{ inputs.minutes }} min · #${{ github.run_number }}
+  DeepRacer · ${{ inputs.mode }} · ${{ inputs.track }} · #${{ github.run_number }}
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 训练（train）或评估已有模型（evaluate）
+        type: choice
+        default: train
+        options: [train, evaluate]
+      evaluation_trials:
+        description: 评估试跑次数（1–20）
+        type: number
+        default: 3
+      auto_evaluate:
+        description: 训练成功并导出检查点后自动评估
+        type: boolean
+        default: true
+      evaluation_video:
+        description: 录制评估视频并提供 MP4 下载
+        type: boolean
+        default: true
       minutes:
         description: 训练时长（分钟，10–300，训练器启动后计时）
         type: number
@@ -18,7 +35,7 @@ on:
         type: boolean
         default: false
       resume_run_id:
-        description: 续训来源的 Run ID（运行详情页 URL 中的数字，留空则新建模型）
+        description: 来源训练 Run ID（续训或评估时填写，留空则新建模型）
         type: string
         required: false
       resume_attempt:
@@ -32,10 +49,17 @@ permissions:
 
 jobs:
   train:
+    if: inputs.mode == 'train'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
+    outputs:
+      model_artifact_id: ${{ steps.model.outputs.artifact-id }}
+      model_attempt: ${{ steps.attempt.outputs.number }}
     env:
       TRAIN_MINUTES: ${{ inputs.minutes }}
+      RUN_MODE: ${{ inputs.mode }}
+      EVAL_TRIALS: ${{ inputs.evaluation_trials }}
+      AUTO_EVALUATE: ${{ inputs.auto_evaluate }}
       TRACK_ID: ${{ inputs.track }}
       LIVE_VIEW: ${{ inputs.live_view }}
       RESUME_RUN_ID: ${{ inputs.resume_run_id }}
@@ -101,6 +125,11 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: Record model attempt
+        id: attempt
+        if: always() && steps.model.outcome == 'success'
+        run: printf 'number=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
       - name: Upload logs and run settings
         if: always() && steps.collect.outcome != 'skipped'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -114,4 +143,94 @@ jobs:
         if: always() && steps.collect.outcome != 'skipped'
         env:
           MODEL_URL: ${{ steps.model.outputs.artifact-url }}
+        run: bash scripts/train.sh summary
+
+  evaluation:
+    needs: train
+    if: >-
+      ${{ !cancelled() && (inputs.mode == 'evaluate' ||
+      (inputs.auto_evaluate && needs.train.result == 'success' && needs.train.outputs.model_artifact_id != '')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    env:
+      RUN_MODE: evaluate
+      EVAL_TRIALS: ${{ inputs.evaluation_trials }}
+      EVAL_VIDEO: ${{ inputs.evaluation_video }}
+      TRACK_ID: ${{ inputs.track }}
+      LIVE_VIEW: ${{ inputs.live_view }}
+      RESUME_RUN_ID: ${{ inputs.mode == 'train' && github.run_id || inputs.resume_run_id }}
+      RESUME_ATTEMPT: ${{ inputs.mode == 'train' && needs.train.outputs.model_attempt || inputs.resume_attempt }}
+      AUTO_MODEL_ID: ${{ needs.train.outputs.model_artifact_id }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+    steps:
+      - name: Check out training configuration
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate evaluation request
+        id: request
+        run: bash scripts/train.sh validate
+
+      - name: Download model for evaluation
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.RESUME_RUN_ID }}
+          name: ${{ inputs.mode == 'evaluate' && format('deepracer-model-{0}-{1}', inputs.resume_run_id, inputs.resume_attempt) || '' }}
+          artifact-ids: ${{ env.AUTO_MODEL_ID }}
+          path: ${{ runner.temp }}/deepracer-resume
+
+      - name: Check out DeepRacer-for-Cloud
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: aws-deepracer-community/deepracer-for-cloud
+          ref: 94294dd70cd18c0ff22cb116b2107f8d5983241a
+          path: .drfc
+          persist-credentials: false
+
+      - name: Prepare SimApp and MinIO
+        timeout-minutes: 30
+        run: bash scripts/train.sh prepare
+
+      - name: Install cloudflared for live viewing
+        if: inputs.live_view
+        continue-on-error: true
+        timeout-minutes: 3
+        run: bash scripts/train.sh install-tunnel
+
+      - name: Evaluate model
+        timeout-minutes: 45
+        run: bash scripts/train.sh evaluate
+
+      - name: Collect evaluation results
+        id: collect
+        if: always() && steps.request.outcome == 'success'
+        timeout-minutes: 8
+        run: bash scripts/train.sh collect
+
+      - name: Upload evaluation analysis and video
+        id: results
+        if: always() && steps.collect.outputs.evaluation == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: deepracer-evaluation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/deepracer-evaluation/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload evaluation diagnostics
+        if: always() && steps.collect.outcome != 'skipped'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: deepracer-eval-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/deepracer-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summarize evaluation
+        if: always() && steps.request.outcome == 'success'
+        env:
+          EVALUATION_URL: ${{ steps.results.outputs.artifact-url }}
         run: bash scripts/train.sh summary
