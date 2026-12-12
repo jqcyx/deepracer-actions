@@ -191,15 +191,54 @@ publish_live_training_graph() {
 
 checkpoint_name() {
     local model_dir="$1/model"
-    local name
-    [[ -s "$model_dir/.coach_checkpoint" ]] || return 1
+    local name first_shard shard_count shard index
+    if [[ ! -s "$model_dir/.coach_checkpoint" ]]; then
+        printf 'Missing model/.coach_checkpoint.\n' >&2
+        return 1
+    fi
     name=$(<"$model_dir/.coach_checkpoint")
-    [[ $name =~ ^[0-9]+_Step-[0-9]+\.ckpt$ ]] || return 1
-    [[ -s "$model_dir/$name.index" && -s "$model_dir/model_metadata.json" ]] || return 1
-    compgen -G "$model_dir/$name.data-*" >/dev/null || return 1
-    jq -e --arg name "$name" '.last_checkpoint.name == $name' \
-        "$model_dir/deepracer_checkpoints.json" >/dev/null 2>&1 || return 1
+    if [[ ! $name =~ ^[0-9]+_Step-[0-9]+\.ckpt$ ]]; then
+        printf 'Unrecognized name in model/.coach_checkpoint.\n' >&2
+        return 1
+    fi
+    if [[ ! -s "$model_dir/$name.index" || ! -s "$model_dir/model_metadata.json" ]]; then
+        printf 'Missing index or model metadata for %s.\n' "$name" >&2
+        return 1
+    fi
+    local -a first_shards=("$model_dir/$name".data-00000-of-*)
+    first_shard=${first_shards[0]##*/}
+    if [[ ${#first_shards[@]} != 1 || ! $first_shard =~ \.data-00000-of-([0-9]{5})$ ]]; then
+        printf 'Missing or ambiguous TensorFlow data shards for %s.\n' "$name" >&2
+        return 1
+    fi
+    shard_count=${BASH_REMATCH[1]}
+    (( 10#$shard_count > 0 )) || return 1
+    for (( index=0; index < 10#$shard_count; index++ )); do
+        printf -v shard '%s.data-%05d-of-%s' "$name" "$index" "$shard_count"
+        if [[ ! -s "$model_dir/$shard" ]]; then
+            printf 'Missing or empty TensorFlow shard %s.\n' "$shard" >&2
+            return 1
+        fi
+    done
     printf '%s\n' "$name"
+}
+
+normalize_checkpoint_index() {
+    local index="$1/model/deepracer_checkpoints.json"
+    local name="$2"
+    if [[ ! -e $index ]]; then
+        printf '{}\n' > "$index"
+    fi
+    if jq -es --arg name "$name" 'length == 1 and .[0].last_checkpoint.name == $name' "$index" >/dev/null; then
+        return 0
+    fi
+    # RL Coach writes weights before Robomaker updates the evaluation index. Keep the best entry,
+    # and leave the newest checkpoint's evaluation score unset when no matching score was written.
+    jq -es --arg name "$name" '
+        if length == 1 and (.[0] | type == "object") then
+            .[0] | .last_checkpoint = {name: $name, avg_eval_metric: null, time_stamp: null}
+        else error("Expected one checkpoint index object") end
+    ' "$index" > "$index.tmp" && mv -f "$index.tmp" "$index"
 }
 
 prepare() {
@@ -214,7 +253,9 @@ prepare() {
             "${hyperparameter_file#"$project_dir/"}" > "$diagnostics_dir/config/sources.txt"
     fi
     if [[ -n ${RESUME_RUN_ID:-} ]]; then
-        checkpoint_name "$resume_dir" || fail 'The selected artifact has no complete last checkpoint.'
+        local name_of_checkpoint
+        name_of_checkpoint=$(checkpoint_name "$resume_dir") || fail 'The selected artifact has no complete last checkpoint.'
+        normalize_checkpoint_index "$resume_dir" "$name_of_checkpoint" || fail 'Could not update the selected model checkpoint index.'
         if [[ $RUN_MODE == train ]] &&
             ! jq -es --slurpfile source "$resume_dir/model/model_metadata.json" \
                 'length == 1 and $source == .' "$action_file" >/dev/null; then
@@ -423,10 +464,12 @@ collect() {
     fi
 
     local name_of_checkpoint
-    if name_of_checkpoint=$(checkpoint_name "$model_dir"); then
+    if name_of_checkpoint=$(checkpoint_name "$model_dir" 2> "$diagnostics_dir/checkpoint-validation.log") &&
+        normalize_checkpoint_index "$model_dir" "$name_of_checkpoint" 2>> "$diagnostics_dir/checkpoint-validation.log"; then
         printf '%s\n' "$name_of_checkpoint" > "$diagnostics_dir/checkpoint.txt"
         printf 'checkpoint=true\n' >> "$GITHUB_OUTPUT"
     else
+        cat "$diagnostics_dir/checkpoint-validation.log" >&2
         printf '::warning::No complete training checkpoint was exported.\n'
     fi
 }
