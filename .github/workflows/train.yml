@@ -30,6 +30,18 @@ on:
         description: SimApp 赛道 ID（默认 re:Invent 2018）
         type: string
         default: reinvent_base
+      reward_function:
+        description: 奖励函数名称（config/rewards 下的文件名，不含 .py）
+        type: string
+        default: default
+      action_space:
+        description: 动作空间名称（config/action-spaces 下的文件名，不含 .json）
+        type: string
+        default: default
+      hyperparameters:
+        description: 超参数名称（config/hyperparameters 下的文件名，不含 .json）
+        type: string
+        default: default
       live_view:
         description: 启用公开的 Cloudflare Quick Tunnel 实时画面
         type: boolean
@@ -61,6 +73,9 @@ jobs:
       EVAL_TRIALS: ${{ inputs.evaluation_trials }}
       AUTO_EVALUATE: ${{ inputs.auto_evaluate }}
       TRACK_ID: ${{ inputs.track }}
+      REWARD_CONFIG: ${{ inputs.reward_function }}
+      ACTION_CONFIG: ${{ inputs.action_space }}
+      HYPERPARAMETER_CONFIG: ${{ inputs.hyperparameters }}
       LIVE_VIEW: ${{ inputs.live_view }}
       RESUME_RUN_ID: ${{ inputs.resume_run_id }}
       RESUME_ATTEMPT: ${{ inputs.resume_attempt }}
@@ -131,6 +146,7 @@ jobs:
         run: printf 'number=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Upload logs and run settings
+        id: logs
         if: always() && steps.collect.outcome != 'skipped'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -143,6 +159,7 @@ jobs:
         if: always() && steps.collect.outcome != 'skipped'
         env:
           MODEL_URL: ${{ steps.model.outputs.artifact-url }}
+          LOGS_URL: ${{ steps.logs.outputs.artifact-url }}
         run: bash scripts/train.sh summary
 
   evaluation:
