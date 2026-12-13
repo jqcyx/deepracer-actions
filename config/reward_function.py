@@ -1,35 +1,48 @@
-"""Reward for re:Invent 2018, adapted from henry2-9/AWS-DeepRacer v1.3."""
+def reward_function(params)
+    # Read input parameters
+    distance_from_center = params['distance_from_center']
+    track_width = params['track_width']
+    all_wheels_on_track = params['all_wheels_on_track']
+    speed = params['speed']
+    SPEED_THRESHOLD = 1
+
+    # Calculate 5 marks father away from the center line
+    marker_1 = 0.1 * track_width
+    marker_2 = 0.20 * track_width
+    marker_3 = 0.30 * track_width
+    marker_4 = 0.40 * track_width
+    marker_5 = 0.5 * track_width
 
 
-def reward_function(params):
-    minimum_reward = 1e-3
-    if params.get("is_offtrack", False) or not params["all_wheels_on_track"]:
-        return minimum_reward
+    # Give higher reward if the car is closer to center line 
+    if distance_from_center <= marker_1 and all_wheels_on_track:
+        reward = 3.0
 
-    distance_from_center = params["distance_from_center"]
-    track_width = params["track_width"]
-    speed = params["speed"]
-    steering = abs(params["steering_angle"])
+    elif distance_from_center <= marker_2 and all_wheels_on_track:
+        reward = 2.5
 
-    if distance_from_center <= 0.10 * track_width:
-        reward = 1.0
-    elif distance_from_center <= 0.25 * track_width:
+    elif distance_from_center <= marker_3 and all_wheels_on_track:
+        reward = 1.5
+
+    elif distance_from_center <= marker_4 and all_wheels_on_track:
+        reward = 1
+
+    elif distance_from_center <= marker_5 and all_wheels_on_track:
         reward = 0.5
-    elif distance_from_center <= 0.50 * track_width:
-        reward = 0.1
-    else:
-        return minimum_reward
 
-    if steering < 5:
-        reward *= 1.4
-    elif steering >= 15:
-        reward *= 0.8
-
-    if speed >= 3.0 and steering < 10:
-        reward *= 1.5
-    elif speed <= 2.0 and steering > 15:
-        reward *= 1.2
     else:
-        reward *= 0.9
+        reward = 1e-3  # likely crashed/ close to off track
+
+   
+    if speed < SPEED_THRESHOLD:
+
+        # Penalize if the car goes too slow
+        reward = reward + 0.5
+
+    else:
+
+        # High reward if the car stays on track and goes fast
+        reward = reward + 1.0
+
 
     return float(reward)
