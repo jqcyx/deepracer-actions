@@ -1,14 +1,14 @@
 {
   "action_space": [
-    {"steering_angle": -30, "speed": 1.5, "index": 0},
-    {"steering_angle": -30, "speed": 2.0, "index": 1},
-    {"steering_angle": -15, "speed": 2.5, "index": 2},
-    {"steering_angle": -15, "speed": 3.0, "index": 3},
-    {"steering_angle": 0, "speed": 3.0, "index": 4},
-    {"steering_angle": 0, "speed": 4.0, "index": 5},
-    {"steering_angle": 15, "speed": 2.5, "index": 6},
-    {"steering_angle": 15, "speed": 3.0, "index": 7},
-    {"steering_angle": 30, "speed": 1.5, "index": 8},
+    {"steering_angle": -20, "speed": 1.4, "index": 0},
+    {"steering_angle": -20, "speed": 2.0, "index": 1},
+    {"steering_angle": -5, "speed": 1.4, "index": 2},
+    {"steering_angle": -5, "speed": 2.0, "index": 3},
+    {"steering_angle": 0, "speed": 1.6, "index": 4},
+    {"steering_angle": 0, "speed": 3.0, "index": 5},
+    {"steering_angle": 5, "speed": 1.4, "index": 6},
+    {"steering_angle": 15, "speed": 2.0, "index": 7},
+    {"steering_angle": 30, "speed": 1.4, "index": 8},
     {"steering_angle": 30, "speed": 2.0, "index": 9}
   ],
   "sensor": ["FRONT_FACING_CAMERA"],
