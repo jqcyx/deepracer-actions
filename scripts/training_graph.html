@@ -4,7 +4,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DeepRacer 训练趋势</title>
 <style>
-    :root { font-family: Inter, "Microsoft YaHei", sans-serif; color: #192432; }
+    :root { font-family: Inter, "Microsoft YaHei", sans-serif; color: #192432;
+            --plot-text: #465567; --plot-grid: #dee5eb; --plot-marker: #708198;
+            --plot-reward: #27853a; --plot-training: #1471b8; --plot-evaluation: #c33732; }
     body { background: #f4f6f8; margin: 0; padding: clamp(12px, 4vw, 40px); }
     main { max-width: 1080px; margin: auto; background: white; border: 1px solid #dfe5ec; border-radius: 12px; padding: clamp(16px, 3vw, 28px); }
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -16,10 +18,16 @@
     label { display: flex; gap: 10px; padding: 10px 0; align-items: center; border-bottom: 1px solid #e4e9ee; font-size: 0.92rem; }
     label span { width: 12px; font-size: 16px; }
     output { display: block; min-height: 1.5em; color: #354657; margin-top: 16px; font-variant-numeric: tabular-nums; }
-    body:has(main[data-live]) { background: transparent; padding: 0; }
-    [data-live] .chart { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-    [data-live] canvas { height: 320px; }
-    [data-live] fieldset { display: flex; flex-wrap: wrap; gap: 0 14px; }
+    body:has(main[data-live]) { background: #161e2d; color-scheme: dark; padding: 0; }
+    [data-live] { background: #1d2838; color: #e8eef6; border-color: #384455; padding: 12px;
+                  --plot-text: #b6c5d7; --plot-grid: #38495e; --plot-marker: #95a9c1;
+                  --plot-reward: #63d48d; --plot-training: #6abaff; --plot-evaluation: #ff8a84; }
+    [data-live] h1 { font-size: 1rem; }
+    [data-live] .chart { grid-template-columns: minmax(0, 1fr); gap: 3px; margin-top: 6px; }
+    [data-live] canvas { display: block; height: clamp(140px, 38vw, 180px); }
+    [data-live] fieldset { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+    [data-live] label { border: 0; padding: 2px 0; gap: 4px; font-size: 0.75rem; }
+    [data-live] output { color: var(--plot-text); margin-top: 6px; font-size: 0.75rem; }
     [data-live] header a { display: none; }
     @media (max-width: 750px) { .chart { grid-template-columns: minmax(0, 1fr); gap: 4px; } }
 </style>
@@ -36,14 +44,28 @@
 </main>
 <script id="training-points" type="application/json"><!--TRAINING_POINTS--></script>
 <script>
-    let points = JSON.parse(document.getElementById('training-points').textContent);
+    function boundCompletion(points) {
+        const bound = value => value === null ? null : Math.max(0, Math.min(100, value));
+        return points.map(point => ({
+            ...point,
+            training_completion: bound(point.training_completion),
+            evaluation_completion: bound(point.evaluation_completion),
+        }));
+    }
+
+    let points = boundCompletion(JSON.parse(document.getElementById('training-points').textContent));
     const canvas = document.getElementById('plot');
     const details = document.getElementById('details');
     const legend = document.getElementById('legend');
+    const liveChart = document.querySelector('main[data-live]');
+    const styles = getComputedStyle(liveChart || document.documentElement);
+    const color = name => styles.getPropertyValue('--plot-' + name).trim();
+    const leftMargin = liveChart ? 48 : 64;
+    const rightMargin = liveChart ? 42 : 67;
     const series = [
-        { key: 'training_reward', label: '平均奖励（训练）', color: '#27853a', symbol: '●', reward: true },
-        { key: 'training_completion', label: '平均完成率（训练）', color: '#1471b8', symbol: '◆' },
-        { key: 'evaluation_completion', label: '平均完成率（轮间评估）', color: '#c33732', symbol: '■' },
+        { key: 'training_reward', label: '平均奖励（训练）', color: color('reward'), symbol: '●', reward: true },
+        { key: 'training_completion', label: '平均完成率（训练）', color: color('training'), symbol: '◆' },
+        { key: 'evaluation_completion', label: '平均完成率（轮间评估）', color: color('evaluation'), symbol: '■' },
     ];
     series.forEach(line => {
         const label = document.createElement('label');
@@ -70,13 +92,13 @@
         const ctx = canvas.getContext('2d');
         ctx.scale(scale, scale);
         if (points.length === 0) {
-            ctx.fillStyle = '#465567';
+            ctx.fillStyle = color('text');
             ctx.font = '14px sans-serif';
             ctx.textAlign = 'center';
             ctx.fillText('等待首批训练指标', width / 2, height / 2);
             return;
         }
-        const left = 64, right = width - 67, top = 36, bottom = height - 48;
+        const left = leftMargin, right = width - rightMargin, top = 32, bottom = height - 40;
         const x = index => points.length === 1 ? (left + right) / 2 : left + index * (right - left) / (points.length - 1);
         const minimum = Math.min(0, ...points.map(point => point.training_reward));
         const maximum = Math.max(0, ...points.map(point => point.training_reward));
@@ -85,13 +107,13 @@
         const high = Math.ceil(maximum / stride) * stride || (low === 0 ? stride * 4 : 0);
         const y = (value, reward) => bottom - (bottom - top) * (reward ? (value - low) / (high - low) : value / 100);
         ctx.font = '12px sans-serif';
-        ctx.fillStyle = '#465567';
+        ctx.fillStyle = color('text');
         ctx.fillText('奖励', 8, 19);
         ctx.textAlign = 'right';
         ctx.fillText('完成率', width - 3, 19);
         for (let tick = 0; tick <= 4; tick++) {
             const position = bottom - (bottom - top) * tick / 4;
-            ctx.strokeStyle = '#dee5eb';
+            ctx.strokeStyle = color('grid');
             ctx.beginPath();
             ctx.moveTo(left, position);
             ctx.lineTo(right, position);
@@ -112,7 +134,7 @@
 
         const best = points.findIndex(point => point.best);
         if (best >= 0) {
-            ctx.strokeStyle = '#708198';
+            ctx.strokeStyle = color('marker');
             ctx.setLineDash([4, 3]);
             ctx.beginPath();
             ctx.moveTo(x(best), top);
@@ -152,7 +174,7 @@
 
     canvas.addEventListener('pointermove', event => {
         if (points.length === 0) return;
-        const fraction = (event.offsetX - 64) / Math.max(1, canvas.clientWidth - 131);
+        const fraction = (event.offsetX - leftMargin) / Math.max(1, canvas.clientWidth - leftMargin - rightMargin);
         const next = Math.max(0, Math.min(points.length - 1, Math.round(fraction * (points.length - 1))));
         if (next !== selected) {
             selected = next;
@@ -168,7 +190,7 @@
                 const latest = await response.json();
                 if (Array.isArray(latest) && latest.length > 0) {
                     const followLatest = selected === points.length - 1;
-                    points = latest;
+                    points = boundCompletion(latest);
                     selected = followLatest ? points.length - 1 : Math.min(selected, points.length - 1);
                     redraw();
                 }
@@ -179,5 +201,13 @@
         setTimeout(refresh, 5000);
     }
 
-    if (document.querySelector('main[data-live]')) refresh();
+    if (liveChart) {
+        const frame = window.frameElement;
+        if (frame) {
+            new ResizeObserver(() => {
+                frame.style.height = Math.ceil(liveChart.getBoundingClientRect().height) + 'px';
+            }).observe(liveChart);
+        }
+        refresh();
+    }
 </script>

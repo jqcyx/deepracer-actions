@@ -70,6 +70,14 @@ def configure_viewer(template, show_training_graph=False):
                                 if (camera.id === 'main_camera') frame.classList.add('camera-frame--follow')
                                 const image = document.createElement('img')''', 1)
     html = html.replace('div.appendChild(image)', 'frame.appendChild(image)\n                                div.appendChild(frame)', 1)
+    html = html.replace('widthSelectionValue = urlWidthSelection || widthSelectionValue', '''widthSelectionValue = urlWidthSelection || widthSelectionValue
+            const numericWidth = Number(widthSelectionValue)
+            const validatedWidth = Math.min(1920, Math.max(160, isNaN(numericWidth) ? 160 : numericWidth))
+            mainContainer.parentElement.style.setProperty('--camera-width', validatedWidth + 'px')''', 1)
+    html = html.replace('''                                const numericWidth = Number(widthSelectionValue)
+                                const validatedWidth = Math.min(1920, Math.max(160, isNaN(numericWidth) ? 160 : numericWidth))
+
+''', '', 1)
     html = html.replace('</style>', '''
         .container { position: static; }
         .navbar { position: static; flex-wrap: wrap; align-items: center; gap: 8px 24px;
@@ -90,8 +98,9 @@ def configure_viewer(template, show_training_graph=False):
         .camera-frame .card-img { display: block; width: 100%; height: auto; }
         /* The 4:3 follow feed has a top band about 16% of its height. */
         .camera-frame--follow .card-img { margin-top: -12%; }
-        .viewer-content iframe { display: block; width: 100%; height: 575px; border: 0; border-radius: 10px; }
-        @media (max-width: 480px) { .viewer-content iframe { height: 620px; } }
+        .viewer-content iframe { display: block; width: min(calc(100% - 26px), var(--camera-width, 480px));
+                                 height: 320px; margin-inline: auto; border: 0; border-radius: 10px;
+                                 background: #161e2d; }
     </style>''', 1)
     graph = ''
     if show_training_graph:
